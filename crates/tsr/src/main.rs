@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tsr_control::client::ControlClient;
 use tsr_control::tailcfg::{
-    DerpMap, Hostinfo, MapRequest, MapResponse, NetInfo, Node, NodeId, RegisterRequest,
+    DerpMap, FilterRule, Hostinfo, MapRequest, MapResponse, NetInfo, Node, NodeId, RegisterRequest,
     RegisterResponseAuth,
 };
 use tsr_control::{bypass, CAPABILITY_VERSION};
@@ -344,7 +344,14 @@ async fn up(a: UpArgs) -> Result<()> {
     let mut netmap = Netmap::default();
     netmap.apply(first);
     let mut current_exit = None;
-    apply_netmap(&netmap, &a, &engine, os_routes.as_mut(), &mut current_exit).await?;
+    apply_netmap(
+        &mut netmap,
+        &a,
+        &engine,
+        os_routes.as_mut(),
+        &mut current_exit,
+    )
+    .await?;
 
     // The engine starts with the LAN endpoints we already reported; later
     // changes (a STUN answer, a new LAN address) are reported as they come.
@@ -371,11 +378,22 @@ async fn up(a: UpArgs) -> Result<()> {
                     && m.node.is_none()
                     && m.peers.is_none()
                     && m.peers_changed.is_empty()
+                    && m.peers_removed.is_empty()
+                    && m.peers_changed_patch.is_empty()
+                    && m.packet_filter.is_none()
+                    && m.packet_filters.is_none()
                 {
                     continue;
                 }
                 netmap.apply(m);
-                apply_netmap(&netmap, &a, &engine, os_routes.as_mut(), &mut current_exit).await?;
+                apply_netmap(
+                    &mut netmap,
+                    &a,
+                    &engine,
+                    os_routes.as_mut(),
+                    &mut current_exit,
+                )
+                .await?;
                 continue;
             }
             Ok(None) => tracing::warn!("map stream ended"),
@@ -414,7 +432,7 @@ fn pin_to_default_interface(exclude: u32) {
 /// Push the netmap into the engine and, with --exit-node / --accept-routes,
 /// into the OS routing table.
 async fn apply_netmap(
-    netmap: &Netmap,
+    netmap: &mut Netmap,
     a: &UpArgs,
     engine: &EngineHandle,
     os_routes: Option<&mut tun::Routes>,
@@ -455,6 +473,9 @@ async fn apply_netmap(
     engine
         .set_peers(netmap.peer_configs(exit, a.accept_routes))
         .await?;
+    if let Some(rules) = netmap.take_filter_update() {
+        engine.set_filter(rules).await?;
+    }
     if let Some(r) = os_routes {
         let mut want = BTreeSet::new();
         if a.accept_routes {
@@ -559,10 +580,43 @@ async fn register(
 #[derive(Default)]
 struct Netmap {
     peers: BTreeMap<NodeId, Node>,
+    /// Packet filter chunks by name (a plain PacketFilter is chunk "base").
+    filters: BTreeMap<String, Vec<FilterRule>>,
+    /// The filter changed since the engine last got it.
+    filter_dirty: bool,
 }
 
 impl Netmap {
+    /// The merged packet filter, if it changed since the last call.
+    fn take_filter_update(&mut self) -> Option<Vec<FilterRule>> {
+        if !std::mem::take(&mut self.filter_dirty) {
+            return None;
+        }
+        Some(self.filters.values().flatten().cloned().collect())
+    }
+
     fn apply(&mut self, m: MapResponse) {
+        if let Some(rules) = m.packet_filter {
+            self.filters.clear();
+            self.filters.insert("base".into(), rules);
+            self.filter_dirty = true;
+        }
+        if let Some(chunks) = m.packet_filters {
+            if chunks.get("*").is_some_and(Option::is_none) {
+                self.filters.clear();
+            }
+            for (name, rules) in chunks {
+                match rules {
+                    Some(r) => {
+                        self.filters.insert(name, r);
+                    }
+                    None => {
+                        self.filters.remove(&name);
+                    }
+                }
+            }
+            self.filter_dirty = true;
+        }
         if let Some(peers) = m.peers {
             self.peers = peers.into_iter().map(|p| (p.id, p)).collect();
         }
@@ -691,5 +745,56 @@ async fn pinger(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(src: &str) -> FilterRule {
+        FilterRule {
+            src_ips: vec![src.into()],
+            ..Default::default()
+        }
+    }
+
+    fn response(j: &str) -> MapResponse {
+        serde_json::from_str(j).unwrap()
+    }
+
+    #[test]
+    fn packet_filter_chunks_merge_and_clear() {
+        let mut n = Netmap::default();
+        assert_eq!(n.take_filter_update(), None, "no filter yet");
+
+        n.apply(response(r#"{"PacketFilter": [{"SrcIPs": ["1.1.1.1"]}]}"#));
+        assert_eq!(n.take_filter_update(), Some(vec![rule("1.1.1.1")]));
+        assert_eq!(n.take_filter_update(), None, "unchanged");
+
+        // A null PacketFilter keeps the old one.
+        n.apply(response(r#"{"PacketFilter": null, "Peers": []}"#));
+        assert_eq!(n.take_filter_update(), None);
+
+        // Incremental chunks add to "base"; a null chunk removes one.
+        n.apply(response(
+            r#"{"PacketFilters": {"x": [{"SrcIPs": ["2.2.2.2"]}]}}"#,
+        ));
+        assert_eq!(
+            n.take_filter_update(),
+            Some(vec![rule("1.1.1.1"), rule("2.2.2.2")])
+        );
+        n.apply(response(r#"{"PacketFilters": {"base": null}}"#));
+        assert_eq!(n.take_filter_update(), Some(vec![rule("2.2.2.2")]));
+
+        // "*": null clears everything before the rest applies.
+        n.apply(response(
+            r#"{"PacketFilters": {"*": null, "y": [{"SrcIPs": ["3.3.3.3"]}]}}"#,
+        ));
+        assert_eq!(n.take_filter_update(), Some(vec![rule("3.3.3.3")]));
+
+        // An empty PacketFilter means block everything new, not "no filter".
+        n.apply(response(r#"{"PacketFilter": []}"#));
+        assert_eq!(n.take_filter_update(), Some(vec![]));
     }
 }

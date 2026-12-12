@@ -216,6 +216,39 @@ pub struct PeerChange {
     pub online: Option<bool>,
 }
 
+/// One packet filter rule: traffic from `src_ips` to `dst_ports` over
+/// `ip_proto` is allowed in. Everything else that isn't a reply is dropped.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct FilterRule {
+    /// "*", an IP, a CIDR, or a range "a-b".
+    #[serde(rename = "SrcIPs", deserialize_with = "null_default")]
+    pub src_ips: Vec<String>,
+    #[serde(deserialize_with = "null_default")]
+    pub dst_ports: Vec<NetPortRange>,
+    /// IP protocol numbers; empty means TCP, UDP, ICMPv4 and ICMPv6.
+    #[serde(rename = "IPProto", deserialize_with = "null_default")]
+    pub ip_proto: Vec<i32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct NetPortRange {
+    /// "*", an IP, a CIDR, or a range "a-b".
+    #[serde(rename = "IP")]
+    pub ip: String,
+    /// Deprecated prefix length for a plain `ip`.
+    pub bits: Option<u8>,
+    pub ports: PortRange,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct PortRange {
+    pub first: u16,
+    pub last: u16,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct MapResponse {
@@ -232,6 +265,11 @@ pub struct MapResponse {
     #[serde(rename = "DERPMap")]
     pub derp_map: Option<DerpMap>,
     pub domain: String,
+    /// The full inbound packet filter; `None` (or null) means unchanged.
+    pub packet_filter: Option<Vec<FilterRule>>,
+    /// Named filter chunks, updated incrementally: a null value deletes that
+    /// chunk, and a null "*" entry clears every chunk first.
+    pub packet_filters: Option<std::collections::BTreeMap<String, Option<Vec<FilterRule>>>>,
 }
 
 #[cfg(test)]
@@ -255,5 +293,30 @@ mod tests {
         assert!(n.allowed_ips.is_empty());
         assert_eq!(n.online, Some(true));
         assert!(m.peers.unwrap().is_empty());
+        assert!(m.packet_filter.is_none());
+    }
+
+    #[test]
+    fn parses_packet_filters() {
+        let j = r#"{
+            "PacketFilter": [{"SrcIPs": ["*"], "DstPorts": [{"IP": "100.64.0.1", "Bits": null,
+                              "Ports": {"First": 22, "Last": 22}}], "IPProto": null}],
+            "PacketFilters": {"*": null, "base": [{"SrcIPs": ["100.64.0.0/10"],
+                              "DstPorts": [{"IP": "*", "Ports": {"First": 0, "Last": 65535}}]}]}
+        }"#;
+        let m: MapResponse = serde_json::from_str(j).unwrap();
+        let f = m.packet_filter.unwrap();
+        assert_eq!(f[0].src_ips, vec!["*"]);
+        assert_eq!(
+            f[0].dst_ports[0].ports,
+            PortRange {
+                first: 22,
+                last: 22
+            }
+        );
+        assert!(f[0].ip_proto.is_empty());
+        let fs = m.packet_filters.unwrap();
+        assert_eq!(fs["*"], None);
+        assert_eq!(fs["base"].as_ref().unwrap()[0].dst_ports[0].ip, "*");
     }
 }

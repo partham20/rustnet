@@ -27,10 +27,11 @@ use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tsr_control::bypass;
-use tsr_control::tailcfg::{DerpMap, DerpNode};
+use tsr_control::tailcfg::{DerpMap, DerpNode, FilterRule};
 
 use crate::derp::{self, DerpClient};
 use crate::disco::{self, Disco, Message};
+use crate::filter::{Filter, Verdict};
 use crate::packet;
 use crate::stun;
 
@@ -82,6 +83,7 @@ pub struct Options {
 
 pub enum Command {
     SetPeers(Vec<PeerConfig>),
+    SetFilter(Vec<FilterRule>),
 }
 
 #[derive(Clone)]
@@ -97,6 +99,15 @@ impl EngineHandle {
     pub async fn set_peers(&self, peers: Vec<PeerConfig>) -> Result<()> {
         self.cmd
             .send(Command::SetPeers(peers))
+            .await
+            .map_err(|_| anyhow::anyhow!("engine stopped"))
+    }
+
+    /// Replace the inbound packet filter (the tailnet ACLs). Until this is
+    /// first called, every inbound packet is allowed.
+    pub async fn set_filter(&self, rules: Vec<FilterRule>) -> Result<()> {
+        self.cmd
+            .send(Command::SetFilter(rules))
             .await
             .map_err(|_| anyhow::anyhow!("engine stopped"))
     }
@@ -180,6 +191,7 @@ struct Engine {
     stun_seen: HashMap<SocketAddr, (SocketAddr, Instant)>,
     last_stun: Option<Instant>,
     endpoints_tx: watch::Sender<Vec<SocketAddr>>,
+    filter: Filter,
 }
 
 /// Bind the WireGuard/disco UDP socket, falling back to any free port when
@@ -248,6 +260,7 @@ pub async fn spawn(
         stun_seen: HashMap::new(),
         last_stun: None,
         endpoints_tx,
+        filter: Filter::default(),
     };
     // Connect to our home region right away so peers can reach us.
     if e.opts.home_derp != 0 {
@@ -277,6 +290,7 @@ pub async fn spawn(
                 }
                 cmd = cmd_rx.recv() => match cmd {
                     Some(Command::SetPeers(p)) => e.set_peers(p),
+                    Some(Command::SetFilter(rules)) => e.filter.set_rules(&rules),
                     None => break,
                 },
                 _ = tick.tick() => e.on_tick().await,
@@ -484,6 +498,7 @@ impl Engine {
             tracing::trace!(%dst, "no peer for destination");
             return;
         };
+        self.filter.outbound(pkt);
         let mut out = vec![0u8; pkt.len() + 148];
         let peer = self.peers.get_mut(&key).unwrap();
         let was_active = peer.active();
@@ -577,7 +592,15 @@ impl Engine {
                     continue;
                 }
                 TunnResult::WriteToTunnelV4(p, _) | TunnResult::WriteToTunnelV6(p, _) => {
-                    let _ = self.to_os.send(p.to_vec()).await;
+                    // WireGuard's cryptokey routing: a peer may only send from
+                    // addresses in its AllowedIPs, so it can't pose as another.
+                    let from_allowed = packet::src_addr(p)
+                        .is_some_and(|ip| peer.cfg.allowed_ips.iter().any(|n| n.contains(&ip)));
+                    if !from_allowed {
+                        tracing::debug!(peer = %peer.cfg.name, src = ?packet::src_addr(p), "dropped: source outside the peer's AllowedIPs");
+                    } else if self.filter.inbound(p) == Verdict::Accept {
+                        let _ = self.to_os.send(p.to_vec()).await;
+                    }
                 }
                 TunnResult::Done => {}
                 TunnResult::Err(e) => tracing::debug!(peer = %peer.cfg.name, "decapsulate: {e:?}"),
@@ -918,5 +941,140 @@ mod tests {
                 ("d.example".to_string(), 3478),
             ]
         );
+    }
+
+    use tsr_control::tailcfg::{NetPortRange, PortRange};
+
+    struct Node {
+        node_private: [u8; 32],
+        disco_private: [u8; 32],
+        ip: Ipv4Addr,
+    }
+
+    impl Node {
+        fn new(seed: u8, ip: Ipv4Addr) -> Self {
+            Node {
+                node_private: [seed; 32],
+                disco_private: [seed.wrapping_add(100); 32],
+                ip,
+            }
+        }
+
+        fn peer_config(&self, port: u16) -> PeerConfig {
+            PeerConfig {
+                name: self.ip.to_string(),
+                node_key: PublicKey::from(&StaticSecret::from(self.node_private)).to_bytes(),
+                disco_key: Disco::new(self.disco_private).public(),
+                allowed_ips: vec![IpNet::from(IpAddr::V4(self.ip))],
+                endpoints: vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port)],
+                derp_region: 0,
+            }
+        }
+
+        async fn start(&self) -> (EngineHandle, mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) {
+            let opts = Options {
+                node_private: self.node_private,
+                disco_private: self.disco_private,
+                derp_map: DerpMap::default(),
+                home_derp: 0,
+                derp_only: false,
+            };
+            let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (inject, from_os) = mpsc::channel(16);
+            let (to_os, received) = mpsc::channel(16);
+            let h = spawn(opts, sock, from_os, to_os).await.unwrap();
+            (h, inject, received)
+        }
+    }
+
+    /// Two engines on localhost, each knowing the other as a peer.
+    async fn pair() -> (
+        (EngineHandle, mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>),
+        (EngineHandle, mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>),
+    ) {
+        let a = Node::new(1, Ipv4Addr::new(100, 64, 0, 1));
+        let b = Node::new(2, Ipv4Addr::new(100, 64, 0, 2));
+        let ea = a.start().await;
+        let eb = b.start().await;
+        ea.0.set_peers(vec![b.peer_config(eb.0.local_addr.port())])
+            .await
+            .unwrap();
+        eb.0.set_peers(vec![a.peer_config(ea.0.local_addr.port())])
+            .await
+            .unwrap();
+        (ea, eb)
+    }
+
+    fn icmp_echo(src: Ipv4Addr, dst: Ipv4Addr, seq: u16) -> Vec<u8> {
+        packet::icmp_echo_request(src, dst, 1, seq)
+    }
+
+    /// Send echo requests from A until one arrives at B, or give up.
+    async fn delivered(
+        inject: &mpsc::Sender<Vec<u8>>,
+        received: &mut mpsc::Receiver<Vec<u8>>,
+        src: Ipv4Addr,
+    ) -> bool {
+        let dst = Ipv4Addr::new(100, 64, 0, 2);
+        for seq in 0..10 {
+            inject.send(icmp_echo(src, dst, seq)).await.unwrap();
+            if let Ok(Some(p)) =
+                tokio::time::timeout(Duration::from_millis(300), received.recv()).await
+            {
+                assert_eq!(packet::dst_addr(&p), Some(dst.into()));
+                return true;
+            }
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn packets_cross_between_two_engines() {
+        let ((_ha, inject_a, _), (_hb, _, mut recv_b)) = pair().await;
+        assert!(delivered(&inject_a, &mut recv_b, Ipv4Addr::new(100, 64, 0, 1)).await);
+    }
+
+    #[tokio::test]
+    async fn spoofed_source_is_dropped() {
+        let ((_ha, inject_a, _), (_hb, _, mut recv_b)) = pair().await;
+        // A claims to be 100.64.0.9, which is not in its AllowedIPs at B.
+        assert!(!delivered(&inject_a, &mut recv_b, Ipv4Addr::new(100, 64, 0, 9)).await);
+    }
+
+    #[tokio::test]
+    async fn packet_filter_applies_to_inbound() {
+        let ((_ha, inject_a, _), (hb, _, mut recv_b)) = pair().await;
+        // B only lets 100.64.0.1 reach TCP port 22: pings are dropped.
+        hb.set_filter(vec![FilterRule {
+            src_ips: vec!["100.64.0.1".into()],
+            dst_ports: vec![NetPortRange {
+                ip: "100.64.0.2".into(),
+                bits: None,
+                ports: PortRange {
+                    first: 22,
+                    last: 22,
+                },
+            }],
+            ip_proto: vec![6],
+        }])
+        .await
+        .unwrap();
+        assert!(!delivered(&inject_a, &mut recv_b, Ipv4Addr::new(100, 64, 0, 1)).await);
+        // Allowing ICMP lets them through.
+        hb.set_filter(vec![FilterRule {
+            src_ips: vec!["*".into()],
+            dst_ports: vec![NetPortRange {
+                ip: "*".into(),
+                bits: None,
+                ports: PortRange {
+                    first: 0,
+                    last: 65535,
+                },
+            }],
+            ip_proto: vec![],
+        }])
+        .await
+        .unwrap();
+        assert!(delivered(&inject_a, &mut recv_b, Ipv4Addr::new(100, 64, 0, 1)).await);
     }
 }

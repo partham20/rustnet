@@ -3,6 +3,7 @@
 //! * [`engine`]: one task that owns the UDP socket and every WireGuard peer.
 //! * [`derp`]: Tailscale's DERP relay client, for peers we can't reach directly.
 //! * [`disco`]: Tailscale's disco ping/pong, used to agree on a direct path.
+//! * [`filter`]: the tailnet ACLs, applied to packets coming in from peers.
 //! * [`tun`]: the OS network interface (Wintun on Windows, /dev/net/tun on Linux).
 //! * [`packet`]: tiny IP helpers (destination lookup, ICMP echo for `--ping`).
 //! * [`stun`]: STUN Binding requests, to learn our public `ip:port`.
@@ -10,6 +11,7 @@
 pub mod derp;
 pub mod disco;
 pub mod engine;
+pub mod filter;
 pub mod packet;
 pub mod stun;
 pub mod tun;

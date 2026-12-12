@@ -13,6 +13,17 @@ pub fn dst_addr(p: &[u8]) -> Option<IpAddr> {
     }
 }
 
+/// Source address of an IPv4 or IPv6 packet.
+pub fn src_addr(p: &[u8]) -> Option<IpAddr> {
+    match p.first()? >> 4 {
+        4 if p.len() >= 20 => Some(IpAddr::V4(Ipv4Addr::new(p[12], p[13], p[14], p[15]))),
+        6 if p.len() >= 40 => Some(IpAddr::V6(Ipv6Addr::from(
+            <[u8; 16]>::try_from(&p[8..24]).ok()?,
+        ))),
+        _ => None,
+    }
+}
+
 fn checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
     for c in data.chunks(2) {
@@ -86,5 +97,6 @@ mod tests {
         assert_eq!(checksum(&p[..20]), 0);
         assert_eq!(checksum(&p[20..]), 0);
         assert_eq!(dst_addr(&p), Some(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2))));
+        assert_eq!(src_addr(&p), Some(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
     }
 }
