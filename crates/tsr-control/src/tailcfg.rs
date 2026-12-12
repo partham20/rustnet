@@ -82,6 +82,9 @@ pub struct DerpNode {
     pub ipv4: String,
     #[serde(rename = "STUNOnly")]
     pub stun_only: bool,
+    /// 0 means 3478; -1 means this node does no STUN.
+    #[serde(rename = "STUNPort")]
+    pub stun_port: i32,
     /// 0 means 443.
     #[serde(rename = "DERPPort")]
     pub derp_port: u16,

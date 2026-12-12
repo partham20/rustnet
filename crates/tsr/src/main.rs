@@ -346,9 +346,23 @@ async fn up(a: UpArgs) -> Result<()> {
     let mut current_exit = None;
     apply_netmap(&netmap, &a, &engine, os_routes.as_mut(), &mut current_exit).await?;
 
+    // The engine starts with the LAN endpoints we already reported; later
+    // changes (a STUN answer, a new LAN address) are reported as they come.
+    let mut endpoints = engine.endpoints.clone();
+    endpoints.borrow_and_update();
+
     loop {
         let next = tokio::select! {
             r = stream.next() => r,
+            Ok(()) = endpoints.changed() => {
+                map_req.endpoints = endpoint_strings(&endpoints.borrow_and_update());
+                if let Err(e) = report_endpoints(&mut client, &map_req).await {
+                    // The map stream most likely broke too; reconnecting
+                    // reports the new endpoints anyway.
+                    tracing::warn!("reporting endpoints: {e:#}");
+                }
+                continue;
+            }
             _ = tokio::signal::ctrl_c() => return shutdown(os_routes),
         };
         match next {
@@ -368,13 +382,14 @@ async fn up(a: UpArgs) -> Result<()> {
             Err(e) => tracing::warn!("map stream: {e:#}"),
         }
         // Reconnect, keeping the engine and its sessions.
-        stream = loop {
+        (client, stream) = loop {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                 _ = tokio::signal::ctrl_c() => return shutdown(os_routes),
             }
-            match reconnect(&a, &st, &map_req, port).await {
-                Ok(s) => break s,
+            map_req.endpoints = endpoint_strings(&endpoints.borrow_and_update());
+            match reconnect(&a, &st, &map_req).await {
+                Ok(c) => break c,
                 Err(e) => tracing::warn!("reconnect: {e:#}"),
             }
         };
@@ -457,12 +472,29 @@ async fn reconnect(
     a: &UpArgs,
     st: &state::State,
     req: &MapRequest,
-    port: u16,
-) -> Result<tsr_control::client::MapStream> {
+) -> Result<(ControlClient, tsr_control::client::MapStream)> {
     let mut c = ControlClient::connect(&a.login.login_server, &st.machine_key).await?;
-    let mut req = req.clone();
-    req.endpoints = local_endpoints(port, a.derp_only);
-    start_map(&mut c, &req).await
+    let stream = start_map(&mut c, req).await?;
+    Ok((c, stream))
+}
+
+fn endpoint_strings(e: &[std::net::SocketAddr]) -> Vec<String> {
+    e.iter().map(|e| e.to_string()).collect()
+}
+
+/// Tell control our new endpoints with a non-streaming update, which control
+/// passes on to every peer.
+async fn report_endpoints(c: &mut ControlClient, req: &MapRequest) -> Result<()> {
+    let update = MapRequest {
+        stream: false,
+        omit_peers: true,
+        keep_alive: false,
+        ..req.clone()
+    };
+    let mut s = c.map(&update).await?;
+    while s.next().await?.is_some() {}
+    tracing::info!(endpoints = ?req.endpoints, "reported endpoints to control");
+    Ok(())
 }
 
 /// Report our endpoints, disco key and hostinfo, then open the streaming poll.
