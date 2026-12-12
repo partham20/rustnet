@@ -164,6 +164,9 @@ cargo build --release -p tsr --target x86_64-pc-windows-gnu   # from Linux, need
 cargo test --workspace
 ```
 
+Every pull request runs the same tests, plus `cargo fmt --check` and
+`cargo clippy`, on Linux and Windows (`.github/workflows/ci.yml`).
+
 On Windows with MSVC, a plain `cargo build --release` works.
 
 ## Layout
