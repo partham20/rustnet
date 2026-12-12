@@ -114,7 +114,12 @@ impl Message {
                 }
             }
             TYPE_CALL_ME_MAYBE => Message::CallMeMaybe {
-                endpoints: body.chunks_exact(18).map(decode_addr).collect(),
+                endpoints: body
+                    .as_chunks::<18>()
+                    .0
+                    .iter()
+                    .map(|c| decode_addr(c))
+                    .collect(),
             },
             t => bail!("unknown disco message type {t}"),
         })
