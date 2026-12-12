@@ -5,11 +5,13 @@
 //! * [`disco`]: Tailscale's disco ping/pong, used to agree on a direct path.
 //! * [`tun`]: the OS network interface (Wintun on Windows, /dev/net/tun on Linux).
 //! * [`packet`]: tiny IP helpers (destination lookup, ICMP echo for `--ping`).
+//! * [`stun`]: STUN Binding requests, to learn our public `ip:port`.
 
 pub mod derp;
 pub mod disco;
 pub mod engine;
 pub mod packet;
+pub mod stun;
 pub mod tun;
 
 /// Local IPv4 addresses peers might reach us on, paired with our UDP port.

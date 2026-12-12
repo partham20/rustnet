@@ -30,6 +30,15 @@ Tested on 2026-10-20 against Headscale 0.26.1 and an unmodified `tailscaled`
 - On Windows 11 it signs in to tailscale.com, creates the Wintun adapter
   and shows as Connected in the admin console.
 
+Added since, covered by unit tests but not yet tried against a real peer
+behind another NAT:
+
+- STUN: every 25 seconds tsr asks up to three STUN servers from the DERP map
+  (home region first) what public `ip:port` they see, and advertises that
+  next to its LAN addresses. When either set changes (new public address,
+  Wi-Fi to Ethernet, a new DHCP lease) it reports the new list to control,
+  so peers behind other NATs can punch a direct path instead of using DERP.
+
 ## Running it on Windows
 
 1. Get an auth key. For tailscale.com, generate one in the admin console under
@@ -165,7 +174,7 @@ On Windows with MSVC, a plain `cargo build --release` works.
 | Crate | What it does |
 |---|---|
 | `crates/tsr-control` | Keys (`mkey:`, `nodekey:`, `discokey:`), the Noise handshake and record layer (`noise.rs`), the `/ts2021` dial (`dial.rs`), the JSON wire types (`tailcfg.rs`), and register/map over HTTP/2 (`client.rs`). |
-| `crates/tsr-net` | The WireGuard engine (`engine.rs`), disco (`disco.rs`), the DERP client (`derp.rs`), and the TUN device: Wintun on Windows, `/dev/net/tun` on Linux for development. |
+| `crates/tsr-net` | The WireGuard engine (`engine.rs`), disco (`disco.rs`), the DERP client (`derp.rs`), STUN (`stun.rs`), and the TUN device: Wintun on Windows, `/dev/net/tun` on Linux for development. |
 | `crates/tsr` | The `tsr up` command: state file, login flow, netmap bookkeeping, reconnects. |
 
 How a packet travels: the OS writes an IP packet to the adapter. The engine
@@ -191,13 +200,11 @@ WireGuard packets are decrypted and written back to the adapter.
 
 Roughly in order of usefulness for a home network:
 
-1. **STUN.** We only advertise LAN addresses, so peers behind other NATs talk
-   to us through DERP (slower) instead of punching a direct path.
-2. **Packet filter.** We don't enforce the tailnet ACLs on inbound traffic;
+1. **Packet filter.** We don't enforce the tailnet ACLs on inbound traffic;
    any peer can reach any port the Windows firewall allows.
-3. **A real Windows service** instead of a scheduled task, plus encrypting
+2. **A real Windows service** instead of a scheduled task, plus encrypting
    the keys (plaintext JSON today, protected only by folder permissions).
-4. **MagicDNS**, so names like `nas.home.arpa` work.
-5. IPv6 underlay sockets, zstd map compression, endpoint re-reporting when the
-   LAN address changes, key expiry and re-login.
-6. IPv6 through exit nodes, and acting as an exit node or subnet router.
+3. **MagicDNS**, so names like `nas.home.arpa` work.
+4. IPv6 underlay sockets (and STUN over IPv6), zstd map compression, key
+   expiry and re-login.
+5. IPv6 through exit nodes, and acting as an exit node or subnet router.

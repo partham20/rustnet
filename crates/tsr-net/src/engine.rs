@@ -9,6 +9,11 @@
 //!
 //! Like Tailscale, the engine is lazy: it only handshakes with and pings a
 //! peer while there is traffic to or from it.
+//!
+//! The engine also keeps our own endpoint list current: the LAN addresses of
+//! this computer plus the public `ip:port` that STUN servers from the DERP map
+//! see the socket as. Changes are published on [`EngineHandle::endpoints`] so
+//! they can be reported to control.
 
 use anyhow::Result;
 use boringtun::noise::handshake::parse_handshake_anon;
@@ -20,13 +25,14 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tsr_control::bypass;
-use tsr_control::tailcfg::DerpMap;
+use tsr_control::tailcfg::{DerpMap, DerpNode};
 
 use crate::derp::{self, DerpClient};
 use crate::disco::{self, Disco, Message};
 use crate::packet;
+use crate::stun;
 
 const MAX_PACKET: usize = 65535;
 const TIMER_TICK: Duration = Duration::from_millis(250);
@@ -40,6 +46,17 @@ const PATH_TRUST: Duration = Duration::from_secs(60);
 const ACTIVE_WINDOW: Duration = Duration::from_secs(120);
 /// Disco pongs to pings that arrived over DERP report this magic address.
 const DERP_MAGIC_IP: Ipv4Addr = Ipv4Addr::new(127, 3, 3, 40);
+/// How often to ask STUN servers for our public address and re-check our LAN
+/// addresses. Also keeps the NAT mapping for our socket alive.
+const STUN_INTERVAL: Duration = Duration::from_secs(25);
+/// A STUN answer older than this no longer counts as one of our endpoints.
+const STUN_TRUST: Duration = Duration::from_secs(65);
+/// Give up on a STUN request after this long.
+const STUN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Ask at most this many STUN servers each round.
+const STUN_SERVERS: usize = 3;
+/// How often to look up STUN server host names again.
+const STUN_RESOLVE: Duration = Duration::from_secs(600);
 
 /// What the control plane tells us about one peer.
 #[derive(Debug, Clone)]
@@ -71,6 +88,9 @@ pub enum Command {
 pub struct EngineHandle {
     cmd: mpsc::Sender<Command>,
     pub local_addr: SocketAddr,
+    /// Where peers can reach us: LAN addresses and STUN-discovered public
+    /// addresses, all with our UDP port. Changes whenever either set changes.
+    pub endpoints: watch::Receiver<Vec<SocketAddr>>,
 }
 
 impl EngineHandle {
@@ -151,6 +171,15 @@ struct Engine {
     to_os: mpsc::Sender<Vec<u8>>,
     /// [`bypass::generation`] the UDP socket was last pinned for.
     bypass_gen: u32,
+    /// Resolved STUN servers, refreshed by a background task.
+    stun_servers: Vec<SocketAddr>,
+    stun_servers_rx: mpsc::Receiver<Vec<SocketAddr>>,
+    /// Binding requests in flight: txid -> (server, sent at).
+    stun_pending: HashMap<stun::TxId, (SocketAddr, Instant)>,
+    /// Latest answer from each STUN server: server -> (our public address, when).
+    stun_seen: HashMap<SocketAddr, (SocketAddr, Instant)>,
+    last_stun: Option<Instant>,
+    endpoints_tx: watch::Sender<Vec<SocketAddr>>,
 }
 
 /// Bind the WireGuard/disco UDP socket, falling back to any free port when
@@ -183,6 +212,21 @@ pub async fn spawn(
     let static_public = PublicKey::from(&static_private);
     let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
     let (derp_tx, mut derp_rx) = mpsc::channel(1024);
+    let initial = if opts.derp_only {
+        Vec::new()
+    } else {
+        sorted(crate::local_endpoints(local_addr.port()))
+    };
+    let (endpoints_tx, endpoints_rx) = watch::channel(initial);
+    let (stun_servers_tx, stun_servers_rx) = mpsc::channel(1);
+    if !opts.derp_only {
+        let targets = stun_targets(&opts.derp_map, opts.home_derp);
+        if targets.is_empty() {
+            tracing::info!("no STUN servers in the DERP map; advertising LAN addresses only");
+        } else {
+            tokio::spawn(resolve_stun_servers(targets, stun_servers_tx));
+        }
+    }
 
     let mut e = Engine {
         sock: sock.clone(),
@@ -198,6 +242,12 @@ pub async fn spawn(
         derp_tx,
         to_os,
         bypass_gen: 0,
+        stun_servers: Vec::new(),
+        stun_servers_rx,
+        stun_pending: HashMap::new(),
+        stun_seen: HashMap::new(),
+        last_stun: None,
+        endpoints_tx,
     };
     // Connect to our home region right away so peers can reach us.
     if e.opts.home_derp != 0 {
@@ -219,6 +269,12 @@ pub async fn spawn(
                     e.on_packet(&d.packet, Src::Derp { region: d.region, key: d.src }).await;
                 }
                 Some(pkt) = from_os.recv() => e.on_os_packet(&pkt).await,
+                Some(servers) = e.stun_servers_rx.recv() => {
+                    tracing::debug!(?servers, "STUN servers");
+                    e.stun_servers = servers;
+                    // Ask right away rather than waiting for the next round.
+                    e.last_stun = None;
+                }
                 cmd = cmd_rx.recv() => match cmd {
                     Some(Command::SetPeers(p)) => e.set_peers(p),
                     None => break,
@@ -232,7 +288,77 @@ pub async fn spawn(
     Ok(EngineHandle {
         cmd: cmd_tx,
         local_addr,
+        endpoints: endpoints_rx,
     })
+}
+
+fn sorted(mut v: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// STUN servers to ask, as (host, port): nodes of our home region first, then
+/// one node from each other region, up to [`STUN_SERVERS`]. A node's `IPv4`
+/// field is used when set, so no DNS lookup is needed for it.
+fn stun_targets(map: &DerpMap, home: i32) -> Vec<(String, u16)> {
+    let stun_node = |n: &DerpNode| -> Option<(String, u16)> {
+        let port = match n.stun_port {
+            -1 => return None,
+            0 => stun::DEFAULT_PORT,
+            p => u16::try_from(p).ok()?,
+        };
+        let host = if !n.ipv4.is_empty() {
+            n.ipv4.clone()
+        } else if !n.host_name.is_empty() {
+            n.host_name.clone()
+        } else {
+            return None;
+        };
+        Some((host, port))
+    };
+    let home_nodes = map
+        .regions
+        .get(&home.to_string())
+        .into_iter()
+        .flat_map(|r| r.nodes.iter().filter_map(stun_node));
+    let others = map
+        .regions
+        .values()
+        .filter(|r| r.region_id != home && !r.avoid)
+        .filter_map(|r| r.nodes.iter().find_map(stun_node));
+    let mut out: Vec<(String, u16)> = Vec::new();
+    for t in home_nodes.chain(others) {
+        if out.len() == STUN_SERVERS {
+            break;
+        }
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// Look up STUN server addresses (IPv4 only, like our socket) now and every
+/// [`STUN_RESOLVE`], handing each result to the engine.
+async fn resolve_stun_servers(targets: Vec<(String, u16)>, tx: mpsc::Sender<Vec<SocketAddr>>) {
+    loop {
+        let mut addrs = Vec::new();
+        for (host, port) in &targets {
+            match tokio::net::lookup_host((host.as_str(), *port)).await {
+                Ok(found) => {
+                    if let Some(a) = found.into_iter().find(|a| a.is_ipv4()) {
+                        addrs.push(a);
+                    }
+                }
+                Err(e) => tracing::debug!("resolving STUN server {host}: {e}"),
+            }
+        }
+        if !addrs.is_empty() && tx.send(addrs).await.is_err() {
+            return;
+        }
+        tokio::time::sleep(STUN_RESOLVE).await;
+    }
 }
 
 impl Engine {
@@ -381,6 +507,14 @@ impl Engine {
     }
 
     async fn on_packet(&mut self, data: &[u8], src: Src) {
+        if let Src::Udp(from) = src {
+            // Only from a server we asked, so a WireGuard packet whose bytes
+            // happen to look like STUN is never mistaken for it.
+            if stun::is_stun(data) && self.stun_servers.contains(&from) {
+                self.on_stun(data, from);
+                return;
+            }
+        }
         if disco::is_disco(data) {
             self.on_disco(data, src).await;
             return;
@@ -544,8 +678,7 @@ impl Engine {
         }
         let region = peer.cfg.derp_region;
         if direct.is_none() && region != 0 {
-            let local_port = self.sock.local_addr().map(|a| a.port()).unwrap_or(0);
-            let endpoints = crate::local_endpoints(local_port);
+            let endpoints = self.endpoints_tx.borrow().clone();
             let cmm = self
                 .disco
                 .seal(&peer.cfg.disco_key, &Message::CallMeMaybe { endpoints });
@@ -555,6 +688,66 @@ impl Engine {
         }
     }
 
+    /// A STUN answer: remember what this server sees us as.
+    fn on_stun(&mut self, data: &[u8], from: SocketAddr) {
+        let Some((txid, mapped)) = stun::parse_response(data) else {
+            return;
+        };
+        if self.stun_pending.remove(&txid).map(|(s, _)| s) != Some(from) {
+            return;
+        }
+        if !mapped.is_ipv4() {
+            return;
+        }
+        let previous = self.stun_seen.insert(from, (mapped, Instant::now()));
+        if previous.map(|(a, _)| a) != Some(mapped) {
+            tracing::debug!(server = %from, %mapped, "STUN");
+        }
+        self.refresh_endpoints();
+    }
+
+    /// Recompute our endpoints and publish them if they changed.
+    fn refresh_endpoints(&mut self) {
+        if self.opts.derp_only {
+            return;
+        }
+        let port = self.sock.local_addr().map(|a| a.port()).unwrap_or(0);
+        self.stun_seen
+            .retain(|_, (_, seen)| seen.elapsed() < STUN_TRUST);
+        let public: Vec<SocketAddr> = self.stun_seen.values().map(|(a, _)| *a).collect();
+        let mut all = crate::local_endpoints(port);
+        all.extend(public.iter().copied());
+        let all = sorted(all);
+        self.endpoints_tx.send_if_modified(|cur| {
+            if *cur == all {
+                return false;
+            }
+            tracing::info!(endpoints = ?all, "our endpoints changed");
+            *cur = all;
+            true
+        });
+    }
+
+    /// Ask every STUN server for our public address.
+    async fn stun_round(&mut self) {
+        self.last_stun = Some(Instant::now());
+        self.stun_pending
+            .retain(|_, (_, sent)| sent.elapsed() < STUN_TIMEOUT);
+        for server in self.stun_servers.clone() {
+            let txid = stun::new_txid();
+            self.stun_pending.insert(txid, (server, Instant::now()));
+            if let Err(e) = self
+                .sock
+                .send_to(&stun::binding_request(txid), server)
+                .await
+            {
+                tracing::debug!(%server, "STUN request: {e}");
+            }
+        }
+        // Also picks up LAN address changes (Wi-Fi to Ethernet, new DHCP lease).
+        self.refresh_endpoints();
+    }
+
     async fn on_tick(&mut self) {
         let generation = bypass::generation();
         if generation != self.bypass_gen {
@@ -562,6 +755,11 @@ impl Engine {
             if let Err(e) = bypass::pin_udp(&self.sock) {
                 tracing::warn!("pinning the UDP socket to the physical interface: {e}");
             }
+            // The socket may now leave through another network: ask again.
+            self.last_stun = None;
+        }
+        if !self.opts.derp_only && self.last_stun.is_none_or(|t| t.elapsed() >= STUN_INTERVAL) {
+            self.stun_round().await;
         }
         let keys: Vec<_> = self.peers.keys().copied().collect();
         let mut out = vec![0u8; MAX_PACKET];
@@ -597,5 +795,128 @@ impl Engine {
                 self.disco_ping(&key).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddrV4;
+    use tsr_control::tailcfg::DerpRegion;
+
+    fn node(region: i32, host: &str, ipv4: &str, stun_port: i32) -> DerpNode {
+        DerpNode {
+            region_id: region,
+            host_name: host.into(),
+            ipv4: ipv4.into(),
+            stun_port,
+            ..Default::default()
+        }
+    }
+
+    fn region(id: i32, nodes: Vec<DerpNode>) -> (String, DerpRegion) {
+        (
+            id.to_string(),
+            DerpRegion {
+                region_id: id,
+                nodes,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// A STUN server on localhost that says it sees every client as `mapped`.
+    async fn fake_stun_server(mapped: SocketAddrV4) -> SocketAddr {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while let Ok((n, from)) = sock.recv_from(&mut buf).await {
+                if n < 20 {
+                    continue;
+                }
+                let mut r = vec![0x01, 0x01, 0x00, 0x0c];
+                r.extend_from_slice(&buf[4..20]); // cookie + txid
+                r.extend_from_slice(&[0x00, 0x20, 0x00, 0x08, 0x00, 0x01]);
+                r.extend_from_slice(&(mapped.port() ^ 0x2112).to_be_bytes());
+                let ip = u32::from(*mapped.ip()) ^ 0x2112_a442;
+                r.extend_from_slice(&ip.to_be_bytes());
+                let _ = sock.send_to(&r, from).await;
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn stun_answer_becomes_an_endpoint() {
+        let public: SocketAddrV4 = "203.0.113.7:4444".parse().unwrap();
+        let server = fake_stun_server(public).await;
+        let map = DerpMap {
+            regions: [region(
+                1,
+                vec![node(1, "", "127.0.0.1", i32::from(server.port()))],
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let opts = Options {
+            node_private: [1; 32],
+            disco_private: [2; 32],
+            derp_map: map,
+            home_derp: 0,
+            derp_only: false,
+        };
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (_to_engine, from_os) = mpsc::channel(1);
+        let (to_os, _from_engine) = mpsc::channel(1);
+        let handle = spawn(opts, sock, from_os, to_os).await.unwrap();
+        let mut endpoints = handle.endpoints.clone();
+        let found = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if endpoints.borrow_and_update().contains(&public.into()) {
+                    return;
+                }
+                endpoints.changed().await.unwrap();
+            }
+        })
+        .await;
+        assert!(found.is_ok(), "endpoints: {:?}", handle.endpoints.borrow());
+    }
+
+    #[test]
+    fn stun_targets_prefer_home_region() {
+        let map = DerpMap {
+            regions: [
+                region(1, vec![node(1, "a.example", "192.0.2.1", 0)]),
+                region(
+                    2,
+                    vec![
+                        node(2, "b1.example", "", 3479),
+                        node(2, "b2.example", "192.0.2.3", 0),
+                    ],
+                ),
+                region(3, vec![node(3, "c.example", "192.0.2.4", -1)]),
+                region(4, vec![node(4, "d.example", "", 0)]),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        assert_eq!(
+            stun_targets(&map, 2),
+            vec![
+                ("b1.example".to_string(), 3479),
+                ("192.0.2.3".to_string(), 3478),
+                ("192.0.2.1".to_string(), 3478),
+            ]
+        );
+        // No home region: one node per region, skipping nodes with STUN off.
+        assert_eq!(
+            stun_targets(&map, 0),
+            vec![
+                ("192.0.2.1".to_string(), 3478),
+                ("b1.example".to_string(), 3479),
+                ("d.example".to_string(), 3478),
+            ]
+        );
     }
 }
